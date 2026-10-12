@@ -14,14 +14,20 @@ public sealed class AcagPserClient : IAcagPserClient
     private readonly string _connectionString;
     private readonly ILogger<AcagPserClient> _logger;
 
-    public AcagPserClient(IAcagHttpClient acagHttpClient, IOptions<PserApiSettings> options, ILogger<AcagPserClient> logger)
+    public AcagPserClient(
+        IAcagHttpClient acagHttpClient,
+        IOptions<PserApiSettings> options,
+        ILogger<AcagPserClient> logger)
     {
         _acagHttpClient = acagHttpClient;
         _connectionString = options.Value.ConnectionString;
         _logger = logger;
     }
 
-    public Task<PserApiResponse<PserLoginData>> LoginAsync(string username, string password, CancellationToken cancellationToken = default)
+    public Task<PserApiResponse<PserLoginData>> LoginAsync(
+        string username,
+        string password,
+        CancellationToken cancellationToken = default)
     {
         var payload = new AcagLoginRequest
         {
@@ -29,88 +35,88 @@ public sealed class AcagPserClient : IAcagPserClient
             Password = password
         };
 
-        return _acagHttpClient.PostAsync<PserLoginData>("/api/auth/login", payload, cancellationToken);
+        return _acagHttpClient.PostAsync<PserLoginData>(
+            "/api/auth/login",
+            payload,
+            cancellationToken);
     }
 
-    public async Task<PserApiResponse<PserEligibilityData>> CheckEligibilityAsync(string cnic, string token, CancellationToken cancellationToken = default)
+    public async Task<PserApiResponse<PserEligibilityData>>
+        CheckEligibilityAsync(
+            string cnic,
+            string token,
+            CancellationToken cancellationToken = default)
     {
-        // ---------------------------------------------------------
-        // 1. Call third-party eligibility API
-        // ---------------------------------------------------------
-
         var payload = new { cnic };
 
-        //var apiResponse = new PserApiResponse<PserEligibilityData>
-        //{
-        //    Success = true,
-        //    StatusCode = 200,
-        //    Message = "CNIC is eligible",
-        //    Data = new PserEligibilityData
-        //    {
-        //        Cnic = cnic,
-        //        PserEligibility = "Up to 50",
-        //        ReasonCode = "VALID"
-        //    },
-        //    Error = null
-        //};
+        var apiResponse =
+            await _acagHttpClient.PostAsync<PserEligibilityData>(
+                "/api/pser/eligibility",
+                payload,
+                token,
+                cancellationToken);
 
-        var apiResponse = await _acagHttpClient.PostAsync<PserEligibilityData>("/api/pser/eligibility", payload, token, cancellationToken);
-
-        // ---------------------------------------------------------
-        // 2. Pass third-party response values to stored procedure
-        // ---------------------------------------------------------
-
-        await SaveEligibilityResponseAsync(cnic, apiResponse, cancellationToken);
-
-        // ---------------------------------------------------------
-        // 3. Return the SAME response received from third-party API
-        // ---------------------------------------------------------
+        // Save the PSER result, including unsuccessful API responses,
+        // using the existing stored procedure.
+        await SaveEligibilityResponseAsync(
+            cnic,
+            apiResponse,
+            cancellationToken);
 
         return apiResponse;
     }
 
-    private async Task SaveEligibilityResponseAsync(string cnic, PserApiResponse<PserEligibilityData> response, CancellationToken cancellationToken)
+    private async Task SaveEligibilityResponseAsync(
+        string cnic,
+        PserApiResponse<PserEligibilityData> response,
+        CancellationToken cancellationToken)
     {
-        await using var connection = new SqlConnection(_connectionString);
-
-        await using var command = new SqlCommand("spUpdatePSEREligibility", connection)
-        {
-            CommandType = CommandType.StoredProcedure,
-            CommandTimeout = 30
-        };
-
-        command.Parameters.Add(
-        new SqlParameter("@CNIC", SqlDbType.VarChar, 13)
-        {
-            Value = cnic
-        });
-
-        // Message
-        command.Parameters.Add(new SqlParameter("@Message", SqlDbType.NVarChar, 500)
-        {
-            Value = (object?)response.Message ?? DBNull.Value
-        });
-
-        // Eligibility
-        command.Parameters.Add(new SqlParameter("@Eligibility", SqlDbType.NVarChar, 100)
-        {
-            Value = (object?)response.Data?.PserEligibility ?? DBNull.Value
-        });
-
-        // ReasonCode
-        command.Parameters.Add(new SqlParameter("@ReasonCode", SqlDbType.NVarChar, 100)
-        {
-            Value = (object?)response.Data?.ReasonCode ?? DBNull.Value
-        });
-
-        // ErrorCode
-        command.Parameters.Add(new SqlParameter("@ErrorCode", SqlDbType.NVarChar, 100)
-        {
-            Value = (object?)response.Error?.Code ?? DBNull.Value
-        });
-
         try
         {
+            await using var connection =
+                new SqlConnection(_connectionString);
+
+            await using var command = new SqlCommand(
+                "spUpdatePSEREligibility",
+                connection)
+            {
+                CommandType = CommandType.StoredProcedure,
+                CommandTimeout = 30
+            };
+
+            command.Parameters.Add(
+                new SqlParameter("@CNIC", SqlDbType.VarChar, 13)
+                {
+                    Value = cnic
+                });
+
+            command.Parameters.Add(
+                new SqlParameter("@Message", SqlDbType.NVarChar, 500)
+                {
+                    Value = (object?)response.Message ?? DBNull.Value
+                });
+
+            command.Parameters.Add(
+                new SqlParameter("@Eligibility", SqlDbType.NVarChar, 100)
+                {
+                    Value = (object?)response.Data?.PserEligibility
+                        ?? DBNull.Value
+                });
+
+            command.Parameters.Add(
+                new SqlParameter("@ReasonCode", SqlDbType.NVarChar, 100)
+                {
+                    Value = (object?)response.Data?.ReasonCode
+                        ?? DBNull.Value
+                });
+
+            command.Parameters.Add(
+                new SqlParameter("@ErrorCode", SqlDbType.NVarChar, 100)
+                {
+                    Value = (object?)response.Error?.Code
+                        ?? DBNull.Value
+                });
+
             await connection.OpenAsync(cancellationToken);
 
             await command.ExecuteNonQueryAsync(cancellationToken);
@@ -118,14 +124,19 @@ public sealed class AcagPserClient : IAcagPserClient
         catch (OperationCanceledException)
             when (cancellationToken.IsCancellationRequested)
         {
+            // Preserve the original cancellation behavior.
             throw;
         }
         catch (SqlException ex)
         {
             _logger.LogError(
                 ex,
-                "Database error while saving PSER eligibility response.");
+                "Database error while saving PSER eligibility response. " +
+                "CNIC: {ApplicantCNIC}",
+                cnic);
 
+            // Rethrow so ApiExceptionMiddleware also records
+            // the exception in dbo.ApiExceptionLogs.
             throw;
         }
     }
